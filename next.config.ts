@@ -1,7 +1,7 @@
 import type { NextConfig } from "next";
+import { withWorkflow } from "workflow/next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
   cacheComponents: true,
   partialPrefetching: true,
   turbopack: {
@@ -12,6 +12,7 @@ const nextConfig: NextConfig = {
       },
     },
   },
+  serverExternalPackages: ["@aws-sdk/client-s3", "@aws-sdk/s3-request-presigner", "groq-sdk"],
 };
 
-export default nextConfig;
+export default withWorkflow(nextConfig);
