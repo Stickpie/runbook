@@ -1,6 +1,7 @@
 import {
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
@@ -84,6 +85,17 @@ export async function getObjectBytes(key: string): Promise<Uint8Array | null> {
     );
     const bytes = await res.Body?.transformToByteArray();
     return bytes ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function headObjectSize(key: string): Promise<number | null> {
+  try {
+    const res = await getR2().send(
+      new HeadObjectCommand({ Bucket: bucket(), Key: key }),
+    );
+    return typeof res.ContentLength === "number" ? res.ContentLength : null;
   } catch {
     return null;
   }
@@ -173,6 +185,19 @@ export async function presignPdfUpload(id: string, contentType: string) {
       ContentType: contentType,
     }),
     { expiresIn: 60 * 30 },
+  );
+  return { url, key };
+}
+
+export async function presignPdfDownload(id: string) {
+  const key = pdfKey(id);
+  const url = await getSignedUrl(
+    getR2(),
+    new GetObjectCommand({
+      Bucket: bucket(),
+      Key: key,
+    }),
+    { expiresIn: 60 * 60 },
   );
   return { url, key };
 }

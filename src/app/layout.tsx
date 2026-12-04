@@ -36,16 +36,10 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
               <span className="text-[var(--cursor)]">~/</span>runbook
             </Link>
             <nav className="flex items-center gap-6 text-xs font-medium uppercase tracking-[0.14em] text-[var(--muted)]">
-              <Link
-                href="/"
-                className="transition hover:text-[var(--ok)]"
-              >
+              <Link href="/" className="transition hover:text-[var(--ok)]">
                 workspace
               </Link>
-              <Link
-                href="/about"
-                className="transition hover:text-[var(--ok)]"
-              >
+              <Link href="/about" className="transition hover:text-[var(--ok)]">
                 about
               </Link>
             </nav>

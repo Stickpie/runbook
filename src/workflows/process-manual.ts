@@ -3,11 +3,13 @@ import {
   normalizeProcedures,
   passagesFromPages,
 } from "@/lib/groq";
-import { parsePdfWithLlamaParse } from "@/lib/llamaparse";
+import { parsePdfFromUrl, parsePdfWithLlamaParse } from "@/lib/llamaparse";
 import {
   datasetKey,
   getObjectBytes,
   loadMeta,
+  pdfKey,
+  presignPdfDownload,
   putJson,
   saveMeta,
 } from "@/lib/r2";
@@ -31,9 +33,25 @@ async function updateProgress(
 
 async function runParse(id: string, filename: string) {
   "use step";
-  const bytes = await getObjectBytes(`uploads/${id}/source.pdf`);
-  if (!bytes) throw new Error("PDF missing in R2");
-  const parsed = await parsePdfWithLlamaParse(bytes, filename);
+  let parsed: {
+    pages: Array<{ page: number; markdown: string }>;
+    fullMarkdown: string;
+  };
+
+  try {
+    const { url } = await presignPdfDownload(id);
+    parsed = await parsePdfFromUrl(url);
+  } catch {
+    // Fallback for environments where LlamaParse cannot fetch the signed URL.
+    const bytes = await getObjectBytes(pdfKey(id));
+    if (!bytes) throw new Error("PDF missing in R2");
+    parsed = await parsePdfWithLlamaParse(bytes, filename);
+  }
+
+  if (parsed.pages.length === 0) {
+    throw new Error("LlamaParse returned no page text");
+  }
+
   const passages = passagesFromPages(parsed.pages);
   await putJson(`uploads/${id}/passages.json`, passages);
   await putJson(`uploads/${id}/pages.json`, parsed.pages);

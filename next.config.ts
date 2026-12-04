@@ -12,7 +12,12 @@ const nextConfig: NextConfig = {
       },
     },
   },
-  serverExternalPackages: ["@aws-sdk/client-s3", "@aws-sdk/s3-request-presigner", "groq-sdk"],
+  serverExternalPackages: [
+    "@aws-sdk/client-s3",
+    "@aws-sdk/lib-storage",
+    "@aws-sdk/s3-request-presigner",
+    "groq-sdk",
+  ],
 };
 
 export default withWorkflow(nextConfig);

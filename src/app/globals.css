@@ -177,3 +177,22 @@ code {
   font-family: var(--font-jetbrains), ui-monospace, monospace;
   color: var(--ok);
 }
+
+.upload-btn {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.upload-btn__fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--accent);
+  transition: width 180ms ease;
+  z-index: 0;
+}
+
+.upload-btn__label {
+  position: relative;
+  z-index: 1;
+}

@@ -4,7 +4,8 @@ import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import type { FileMeta } from "@/lib/types";
 
 const POLL_MS = 2500;
-const DIRECT_LIMIT = 4 * 1024 * 1024;
+const DIRECT_LIMIT = 3 * 1024 * 1024;
+const CHUNK_SIZE = 3 * 1024 * 1024;
 
 function statusColor(status: FileMeta["status"]) {
   if (status === "ready") return "var(--ok)";
@@ -13,17 +14,12 @@ function statusColor(status: FileMeta["status"]) {
   return "var(--warn)";
 }
 
-function formatBytes(n: number) {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 export function Workspace() {
   const inputRef = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<FileMeta[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const [pendingDelete, setPendingDelete] = useState<FileMeta | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [, startTransition] = useTransition();
@@ -31,7 +27,13 @@ export function Workspace() {
   const active = useMemo(
     () =>
       files.filter((f) =>
-        ["uploaded", "parsing", "normalizing", "generating"].includes(f.status),
+        [
+          "awaiting_upload",
+          "uploaded",
+          "parsing",
+          "normalizing",
+          "generating",
+        ].includes(f.status),
       ),
     [files],
   );
@@ -60,15 +62,43 @@ export function Workspace() {
   }, [active.length]);
 
   async function uploadViaServer(file: File) {
-    const form = new FormData();
-    form.append("file", file);
-    const res = await fetch("/api/files/upload", { method: "POST", body: form });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Upload failed");
+    setUploadProgress(5);
+    await new Promise<void>((resolve, reject) => {
+      const form = new FormData();
+      form.append("file", file);
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/files/upload");
+      xhr.upload.onprogress = (event) => {
+        if (!event.lengthComputable) return;
+        const pct = Math.max(
+          5,
+          Math.min(92, Math.round((event.loaded / event.total) * 90)),
+        );
+        setUploadProgress(pct);
+      };
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          setUploadProgress(100);
+          resolve();
+          return;
+        }
+        let message = `Upload failed (${xhr.status})`;
+        try {
+          const data = JSON.parse(xhr.responseText) as { error?: string };
+          message = data.error || message;
+        } catch {
+          // keep default
+        }
+        reject(new Error(message));
+      };
+      xhr.onerror = () => reject(new TypeError("Network error while uploading"));
+      xhr.send(form);
+    });
   }
 
-  async function uploadViaPresign(file: File) {
-    const create = await fetch("/api/files", {
+  async function uploadViaChunks(file: File) {
+    setUploadProgress(1);
+    const initRes = await fetch("/api/files/init", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -77,47 +107,88 @@ export function Workspace() {
         contentType: file.type || "application/pdf",
       }),
     });
-    const created = await create.json();
-    if (!create.ok) throw new Error(created.error || "Could not create upload");
-
-    const put = await fetch(created.uploadUrl as string, {
-      method: "PUT",
-      headers: { "Content-Type": file.type || "application/pdf" },
-      body: file,
-    });
-    if (!put.ok) {
-      throw new Error(
-        "Direct R2 upload blocked. Add CORS on the runbook-pdfs bucket (see About), or use a PDF under 4MB.",
-      );
+    const initData = await initRes.json();
+    if (!initRes.ok) {
+      throw new Error(initData.error || "Could not start upload");
     }
 
-    const processRes = await fetch(`/api/files/${created.id}/process`, {
+    const id = initData.id as string;
+    const total = Math.ceil(file.size / CHUNK_SIZE);
+    let uploadedBytes = 0;
+
+    for (let index = 0; index < total; index++) {
+      const start = index * CHUNK_SIZE;
+      const end = Math.min(start + CHUNK_SIZE, file.size);
+      const blob = file.slice(start, end);
+      const form = new FormData();
+      form.append("part", blob, `part-${index}`);
+      form.append("index", String(index));
+      form.append("total", String(total));
+
+      const chunkRes = await fetch(`/api/files/${id}/chunk`, {
+        method: "POST",
+        body: form,
+      });
+      if (!chunkRes.ok) {
+        let message = `Chunk ${index + 1}/${total} failed`;
+        try {
+          const data = await chunkRes.json();
+          message = data.error || message;
+        } catch {
+          message = `${message} (${chunkRes.status})`;
+        }
+        throw new Error(message);
+      }
+
+      uploadedBytes += blob.size;
+      // Reserve the last ~8% for assemble + queue.
+      const pct = Math.min(
+        92,
+        Math.round((uploadedBytes / file.size) * 92),
+      );
+      setUploadProgress(Math.max(2, pct));
+    }
+
+    setUploadProgress(94);
+    const completeRes = await fetch(`/api/files/${id}/complete`, {
       method: "POST",
     });
-    const processData = await processRes.json();
-    if (!processRes.ok) throw new Error(processData.error || "Process failed");
+    const completeData = await completeRes.json();
+    if (!completeRes.ok) {
+      throw new Error(completeData.error || "Could not finish upload");
+    }
+    setUploadProgress(100);
   }
 
   async function onPick(fileList: FileList | null) {
     if (!fileList?.length) return;
     setError(null);
     setUploading(true);
+    setUploadProgress(0);
     try {
       for (const file of Array.from(fileList)) {
         if (!file.name.toLowerCase().endsWith(".pdf")) {
           throw new Error(`${file.name} is not a PDF`);
         }
+        setUploadProgress(0);
         if (file.size <= DIRECT_LIMIT) {
           await uploadViaServer(file);
         } else {
-          await uploadViaPresign(file);
+          await uploadViaChunks(file);
         }
       }
       await refresh();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Upload failed");
+      const message =
+        e instanceof TypeError
+          ? "Network error while uploading. For large PDFs, keep this tab open until upload finishes."
+          : e instanceof Error
+            ? e.message
+            : "Upload failed";
+      setError(message);
     } finally {
       setUploading(false);
+      setUploadProgress(0);
       if (inputRef.current) inputRef.current.value = "";
     }
   }
@@ -147,7 +218,7 @@ export function Workspace() {
         <p className="prompt mb-3 text-xs font-semibold uppercase tracking-[0.18em] text-[var(--accent)]">
           sft from manuals
         </p>
-        <h1 className="display mb-4 text-5xl font-extrabold leading-[1.05] tracking-tight sm:text-6xl">
+        <h1 className="display mb-4 text-5xl font-extrabold leading-[0.95] tracking-tight sm:text-6xl">
           Runbook
           <span className="cursor-blink" aria-hidden />
         </h1>
@@ -170,9 +241,26 @@ export function Workspace() {
             type="button"
             disabled={uploading}
             onClick={() => inputRef.current?.click()}
-            className="border border-[var(--accent)] bg-[var(--accent)] px-5 py-2.5 text-sm font-semibold text-[var(--accent-ink)] transition hover:brightness-110 disabled:opacity-60"
+            className="upload-btn border border-[var(--accent)] px-5 py-2.5 text-sm font-semibold text-[var(--accent)] transition hover:text-[var(--accent-ink)] disabled:hover:text-[var(--accent)]"
+            style={{
+              color:
+                uploading && uploadProgress > 42
+                  ? "var(--accent-ink)"
+                  : undefined,
+            }}
+            aria-busy={uploading}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={uploading ? uploadProgress : undefined}
           >
-            {uploading ? "./upload …" : "+ add pdf"}
+            <span
+              className="upload-btn__fill"
+              style={{ width: uploading ? `${uploadProgress}%` : "0%" }}
+              aria-hidden
+            />
+            <span className="upload-btn__label">
+              {uploading ? `./upload ${uploadProgress}%` : "+ add pdf"}
+            </span>
           </button>
           <input
             ref={inputRef}
@@ -210,44 +298,20 @@ export function Workspace() {
                 key={file.id}
                 className="border border-[var(--line)] bg-[var(--panel)] px-4 py-4"
               >
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <p className="font-semibold tracking-tight text-[var(--ink)]">
-                      <span className="text-[var(--muted)]">./</span>
-                      {file.filename}
-                    </p>
-                    <p className="mt-1 text-xs text-[var(--muted)]">
-                      {formatBytes(file.size)}
-                      {file.pageCount ? ` · ${file.pageCount} pages` : ""}
-                      {file.procedureCount
-                        ? ` · ${file.procedureCount} procedures`
-                        : ""}
-                      {file.exampleCount
-                        ? ` · ${file.exampleCount} examples`
-                        : ""}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2 sm:gap-3">
-                    <span
-                      className="text-[10px] font-semibold uppercase tracking-[0.14em]"
-                      style={{ color: statusColor(file.status) }}
-                    >
-                      [{file.status.replaceAll("_", " ")}]
-                    </span>
-                    {file.status === "ready" ? (
-                      <a
-                        href={`/api/files/${file.id}/download`}
-                        className="border border-[var(--ok)] px-3 py-1.5 text-xs font-semibold text-[var(--ok)] transition hover:bg-[var(--ok)] hover:text-[var(--bg)]"
-                      >
-                        download json
-                      </a>
-                    ) : null}
+                <div className="flex flex-col gap-3">
+                  <div className="flex items-start gap-2">
+                    <div className="min-w-0 flex-1">
+                      <p className="break-all font-semibold tracking-tight text-[var(--ink)]">
+                        <span className="text-[var(--muted)]">./</span>
+                        {file.filename}
+                      </p>
+                    </div>
                     <button
                       type="button"
                       aria-label={`Delete ${file.filename}`}
                       title="Delete"
                       onClick={() => setPendingDelete(file)}
-                      className="ml-1 inline-flex h-8 w-8 items-center justify-center text-[var(--muted)] transition hover:bg-[rgba(255,107,90,0.12)] hover:text-[var(--err)]"
+                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center text-[var(--muted)] transition hover:bg-[rgba(255,107,90,0.12)] hover:text-[var(--err)]"
                     >
                       <svg
                         width="14"
@@ -265,11 +329,31 @@ export function Workspace() {
                       </svg>
                     </button>
                   </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className="text-[10px] font-semibold uppercase tracking-[0.14em]"
+                      style={{ color: statusColor(file.status) }}
+                    >
+                      [{file.status.replaceAll("_", " ")}]
+                    </span>
+                    {file.status === "ready" ? (
+                      <a
+                        href={`/api/files/${file.id}/download`}
+                        className="border border-[var(--ok)] px-3 py-1.5 text-xs font-semibold text-[var(--ok)] transition hover:bg-[var(--ok)] hover:text-[var(--bg)]"
+                      >
+                        download json
+                      </a>
+                    ) : null}
+                  </div>
                 </div>
 
-                {["uploaded", "parsing", "normalizing", "generating"].includes(
-                  file.status,
-                ) ? (
+                {[
+                  "awaiting_upload",
+                  "uploaded",
+                  "parsing",
+                  "normalizing",
+                  "generating",
+                ].includes(file.status) ? (
                   <div className="mt-4">
                     <div className="mb-2 flex items-center justify-between text-xs text-[var(--muted)]">
                       <span className="pulse-soft">{file.stage}</span>
@@ -311,7 +395,7 @@ export function Workspace() {
               id="delete-title"
               className="display text-xl font-bold tracking-tight"
             >
-              <span className="text-[var(--err)]">rm</span> this file?
+              Delete this file?
             </h3>
             <p className="mt-3 text-sm text-[var(--muted)]">
               This permanently removes{" "}
